@@ -7,3 +7,4 @@
 *.db-wal
 server/uploads/
 dist/
+node_modules/
