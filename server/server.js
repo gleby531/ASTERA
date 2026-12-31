@@ -1,529 +1,334 @@
 
 const express = require("express");
 const cors = require("cors");
-const bcrypt = require("bcryptjs");
+const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const Database = require("better-sqlite3");
-const http = require("http");
+const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
-const multer = require("multer");
+const http = require("http");
 const { Server } = require("socket.io");
 
 const app = express();
 const server = http.createServer(app);
 
-// ===============================
-// ASTERA CONFIGURATION
-// ===============================
-
 const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || "astera-local-development-secret";
+const CLIENT_ORIGIN = process.env.CORS_ORIGIN || "http://localhost:5173";
 
-const SECRET = process.env.JWT_SECRET;
+const DATA_DIR = process.env.ASTERA_DATA_DIR || __dirname;
+const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 
-if (!SECRET && process.env.NODE_ENV === "production") {
-  throw new Error("JWT_SECRET must be configured in production");
-}
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-if (!SECRET) {
-  console.warn("WARNING: Using development JWT secret");
-}
-
-const JWT_SECRET =
-  SECRET || "astera-local-development-secret-change-me";
-
-// Add your deployed frontend URL to CORS_ORIGIN on Render.
-// Example: https://astera-client.onrender.com
-const allowedOrigins = (
-  process.env.CORS_ORIGIN || "http://localhost:5173"
-)
-  .split(",")
-  .map(origin => origin.trim())
-  .filter(Boolean);
-
-const corsOptions = {
-  origin(origin, callback) {
-    if (!origin || allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-
-    callback(new Error("Origin not allowed by CORS"));
-  },
-  methods: ["GET", "POST", "PUT", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"]
-};
-
-app.use(cors(corsOptions));
-app.use(express.json({ limit: "1mb" }));
-
-// ===============================
-// STORAGE
-// ===============================
-
-// On Render, set ASTERA_DATA_DIR=/var/data
-// and attach a persistent disk mounted at /var/data.
-
-const dataDir =
-  process.env.ASTERA_DATA_DIR || __dirname;
-
-fs.mkdirSync(dataDir, { recursive: true });
-
-const databasePath = path.join(dataDir, "astera.db");
-const uploadDir = path.join(dataDir, "uploads");
-
-fs.mkdirSync(uploadDir, { recursive: true });
-
-const db = new Database(databasePath);
-
+const db = new Database(path.join(DATA_DIR, "astera.db"));
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
-
-app.use("/uploads", express.static(uploadDir));
-
-// ===============================
-// SOCKET.IO
-// ===============================
-
-const io = new Server(server, {
-  cors: {
-    origin: allowedOrigins,
-    methods: ["GET", "POST"]
-  }
-});
-
-// ===============================
-// DATABASE
-// ===============================
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE NOT NULL,
-    password TEXT NOT NULL
+    username TEXT NOT NULL UNIQUE,
+    password TEXT NOT NULL,
+    avatar TEXT DEFAULT '',
+    about TEXT DEFAULT '',
+    status TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL,
     channel TEXT NOT NULL,
-    content TEXT NOT NULL,
+    text TEXT NOT NULL,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
   );
 `);
 
-const userColumns = db
-  .prepare("PRAGMA table_info(users)")
-  .all();
-
-const columnNames = userColumns.map(column => column.name);
-
-if (!columnNames.includes("avatar")) {
-  db.exec("ALTER TABLE users ADD COLUMN avatar TEXT");
-}
-
-if (!columnNames.includes("status")) {
-  db.exec(
-    "ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'На связи'"
-  );
-}
-
-if (!columnNames.includes("about")) {
-  db.exec(
-    "ALTER TABLE users ADD COLUMN about TEXT DEFAULT ''"
-  );
-}
-
-// ===============================
-// HEALTH CHECK
-// ===============================
-
-app.get("/", (req, res) => {
-  res.json({
-    name: "ASTERA",
-    status: "online",
-    message: "ASTERA server is running"
-  });
-});
-
-app.get("/health", (req, res) => {
-  res.json({ status: "ok" });
-});
-
-// ===============================
-// AUTHENTICATION
-// ===============================
-
-function authenticate(req, res, next) {
-  const header = req.headers.authorization;
-
-  if (!header || !header.startsWith("Bearer ")) {
-    return res.status(401).json({
-      error: "Необходим вход в аккаунт"
-    });
-  }
-
-  try {
-    req.user = jwt.verify(
-      header.slice(7),
-      JWT_SECRET
-    );
-
-    next();
-  } catch {
-    return res.status(401).json({
-      error: "Сессия истекла. Войди снова."
-    });
+const userColumns = db.prepare("PRAGMA table_info(users)").all().map(c => c.name);
+for (const [name, definition] of [
+  ["avatar", "TEXT DEFAULT ''"],
+  ["about", "TEXT DEFAULT ''"],
+  ["status", "TEXT DEFAULT ''"]
+]) {
+  if (!userColumns.includes(name)) {
+    db.exec(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
   }
 }
 
-// ===============================
-// REGISTER
-// ===============================
+const corsOptions = {
+  origin: CLIENT_ORIGIN.split(",").map(value => value.trim()),
+  credentials: true
+};
 
-app.post("/api/register", async (req, res) => {
-  try {
-    const username =
-      typeof req.body.username === "string"
-        ? req.body.username.trim()
-        : "";
+app.use(cors(corsOptions));
+app.use(express.json({ limit: "2mb" }));
+app.use("/uploads", express.static(UPLOAD_DIR));
 
-    const password =
-      typeof req.body.password === "string"
-        ? req.body.password
-        : "";
-
-    if (
-      !username ||
-      username.length > 30 ||
-      password.length < 6 ||
-      password.length > 128
-    ) {
-      return res.status(400).json({
-        error: "Укажи имя до 30 символов и пароль от 6 до 128 символов"
-      });
-    }
-
-    const hash = await bcrypt.hash(password, 10);
-
-    const result = db.prepare(`
-      INSERT INTO users (username, password)
-      VALUES (?, ?)
-    `).run(username, hash);
-
-    const token = jwt.sign(
-      {
-        id: result.lastInsertRowid,
-        username
-      },
-      JWT_SECRET
-    );
-
-    res.json({
-      token,
-      username
-    });
-  } catch (error) {
-    if (error.code === "SQLITE_CONSTRAINT_UNIQUE") {
-      return res.status(409).json({
-        error: "Такое имя уже занято"
-      });
-    }
-
-    console.error("Register error:", error);
-
-    res.status(500).json({
-      error: "Ошибка регистрации"
-    });
+const io = new Server(server, {
+  cors: {
+    origin: corsOptions.origin,
+    methods: ["GET", "POST"],
+    credentials: true
   }
 });
-
-// ===============================
-// LOGIN
-// ===============================
-
-app.post("/api/login", async (req, res) => {
-  try {
-    const username =
-      typeof req.body.username === "string"
-        ? req.body.username.trim()
-        : "";
-
-    const password =
-      typeof req.body.password === "string"
-        ? req.body.password
-        : "";
-
-    const user = db.prepare(`
-      SELECT * FROM users WHERE username = ?
-    `).get(username);
-
-    if (
-      !user ||
-      !(await bcrypt.compare(password, user.password))
-    ) {
-      return res.status(401).json({
-        error: "Неверное имя или пароль"
-      });
-    }
-
-    const token = jwt.sign(
-      {
-        id: user.id,
-        username: user.username
-      },
-      JWT_SECRET
-    );
-
-    res.json({
-      token,
-      username: user.username
-    });
-  } catch (error) {
-    console.error("Login error:", error);
-
-    res.status(500).json({
-      error: "Ошибка входа"
-    });
-  }
-});
-
-// ===============================
-// PROFILE
-// ===============================
-
-app.get("/api/profile", authenticate, (req, res) => {
-  const profile = db.prepare(`
-    SELECT username, avatar, status, about
-    FROM users
-    WHERE id = ?
-  `).get(req.user.id);
-
-  if (!profile) {
-    return res.status(404).json({
-      error: "Профиль не найден"
-    });
-  }
-
-  res.json(profile);
-});
-
-app.put("/api/profile", authenticate, (req, res) => {
-  const { status, about } = req.body;
-
-  db.prepare(`
-    UPDATE users
-    SET status = ?, about = ?
-    WHERE id = ?
-  `).run(
-    String(status || "На связи").slice(0, 40),
-    String(about || "").slice(0, 300),
-    req.user.id
-  );
-
-  res.json({ success: true });
-});
-
-// ===============================
-// AVATAR UPLOAD
-// ===============================
 
 const storage = multer.diskStorage({
-  destination: (req, file, callback) => {
-    callback(null, uploadDir);
-  },
-
-  filename: (req, file, callback) => {
-    const extension =
-      path.extname(file.originalname).toLowerCase();
-
-    callback(
-      null,
-      `avatar-${req.user.id}-${Date.now()}${extension}`
-    );
+  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
   }
 });
 
 const upload = multer({
   storage,
-
-  limits: {
-    fileSize: 5 * 1024 * 1024
-  },
-
-  fileFilter: (req, file, callback) => {
-    const allowedTypes = [
-      "image/jpeg",
-      "image/png",
-      "image/webp",
-      "image/gif"
-    ];
-
-    if (!allowedTypes.includes(file.mimetype)) {
-      return callback(
-        new Error("Разрешены только JPG, PNG, WEBP и GIF")
-      );
+  limits: { fileSize: 3 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.mimetype)) {
+      return cb(new Error("Only JPG, PNG, WEBP and GIF images are allowed"));
     }
-
-    callback(null, true);
+    cb(null, true);
   }
 });
 
-app.post(
-  "/api/profile/avatar",
-  authenticate,
-  (req, res) => {
-    upload.single("avatar")(req, res, error => {
-      if (error) {
-        return res.status(400).json({
-          error: error.message ||
-            "Не удалось загрузить изображение"
-        });
-      }
+function createToken(user) {
+  return jwt.sign(
+    { id: user.id, username: user.username },
+    JWT_SECRET,
+    { expiresIn: "7d" }
+  );
+}
 
-      if (!req.file) {
-        return res.status(400).json({
-          error: "Выбери изображение"
-        });
-      }
+function auth(req, res, next) {
+  const header = req.headers.authorization || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
 
-      const old = db.prepare(`
-        SELECT avatar FROM users WHERE id = ?
-      `).get(req.user.id);
-
-      const avatar = `/uploads/${req.file.filename}`;
-
-      db.prepare(`
-        UPDATE users SET avatar = ? WHERE id = ?
-      `).run(avatar, req.user.id);
-
-      if (old && old.avatar) {
-        const oldPath = path.join(
-          uploadDir,
-          path.basename(old.avatar)
-        );
-
-        if (fs.existsSync(oldPath)) {
-          fs.unlinkSync(oldPath);
-        }
-      }
-
-      res.json({ avatar });
-    });
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    res.status(401).json({ error: "Unauthorized" });
   }
-);
+}
 
-// ===============================
-// MESSAGES
-// ===============================
+function publicUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    avatar: user.avatar || "",
+    about: user.about || "",
+    status: user.status || ""
+  };
+}
 
-app.get(
-  "/api/messages/:channel",
-  authenticate,
-  (req, res) => {
-    const channel = req.params.channel.slice(0, 50);
+app.get("/api/health", (_req, res) => {
+  res.json({ status: "ok" });
+});
 
-    const messages = db.prepare(`
-      SELECT * FROM messages
-      WHERE channel = ?
-      ORDER BY id ASC
-      LIMIT 100
-    `).all(channel);
+app.post("/api/register", async (req, res) => {
+  try {
+    const username = String(req.body.username || "").trim();
+    const password = String(req.body.password || "");
 
-    res.json(messages);
+    if (!/^[a-zA-Z0-9_]{3,24}$/.test(username)) {
+      return res.status(400).json({
+        error: "Username must be 3–24 characters: letters, numbers or underscore"
+      });
+    }
+
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ error: "Password must be 6–128 characters" });
+    }
+
+    const hash = await bcrypt.hash(password, 12);
+    const result = db.prepare(
+      "INSERT INTO users (username, password) VALUES (?, ?)"
+    ).run(username, hash);
+
+    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(result.lastInsertRowid);
+    res.status(201).json({ token: createToken(user), user: publicUser(user) });
+  } catch (error) {
+    if (String(error.message).includes("UNIQUE")) {
+      return res.status(409).json({ error: "Username already exists" });
+    }
+    console.error(error);
+    res.status(500).json({ error: "Registration failed" });
   }
-);
+});
 
-// ===============================
-// REAL-TIME CHAT
-// ===============================
+app.post("/api/login", async (req, res) => {
+  try {
+    const username = String(req.body.username || "").trim();
+    const password = String(req.body.password || "");
+    const user = db.prepare("SELECT * FROM users WHERE username = ?").get(username);
 
-// Compatibility with the existing frontend.
-// Before public launch, Socket.IO must also
-// authenticate users with their JWT tokens.
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return res.status(401).json({ error: "Invalid username or password" });
+    }
+
+    res.json({ token: createToken(user), user: publicUser(user) });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Login failed" });
+  }
+});
+
+app.get("/api/profile", auth, (req, res) => {
+  const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
+  if (!user) return res.status(404).json({ error: "User not found" });
+  res.json({ user: publicUser(user) });
+});
+
+app.get("/api/users/:username", auth, (req, res) => {
+  const user = db.prepare(
+    "SELECT id, username, avatar, about, status FROM users WHERE username = ?"
+  ).get(req.params.username);
+
+  if (!user) return res.status(404).json({ error: "User not found" });
+  res.json({ user: publicUser(user) });
+});
+
+app.put("/api/profile", auth, (req, res) => {
+  const about = String(req.body.about || "").slice(0, 300);
+  const status = String(req.body.status || "").slice(0, 80);
+
+  db.prepare("UPDATE users SET about = ?, status = ? WHERE id = ?")
+    .run(about, status, req.user.id);
+
+  const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
+  res.json({ user: publicUser(user) });
+});
+
+app.post("/api/profile/avatar", auth, (req, res) => {
+  upload.single("avatar")(req, res, error => {
+    if (error) return res.status(400).json({ error: error.message });
+    if (!req.file) return res.status(400).json({ error: "Choose an image" });
+
+    const user = db.prepare("SELECT * FROM users WHERE id = ?").get(req.user.id);
+    if (user?.avatar) {
+      const oldFile = path.join(UPLOAD_DIR, path.basename(user.avatar));
+      if (fs.existsSync(oldFile)) fs.unlinkSync(oldFile);
+    }
+
+    const avatar = `/uploads/${req.file.filename}`;
+    db.prepare("UPDATE users SET avatar = ? WHERE id = ?").run(avatar, req.user.id);
+
+    res.json({ avatar });
+  });
+});
+
+app.get("/api/messages/:channel", auth, (req, res) => {
+  const channel = String(req.params.channel || "").slice(0, 40);
+  const messages = db.prepare(`
+    SELECT messages.id, messages.username, messages.channel, messages.text,
+           messages.created_at, users.avatar
+    FROM messages
+    LEFT JOIN users ON users.username = messages.username
+    WHERE messages.channel = ?
+    ORDER BY messages.id DESC
+    LIMIT 100
+  `).all(channel).reverse();
+
+  res.json({ messages });
+});
+
+const onlineUsers = new Map();
+
+function emitOnlineUsers() {
+  io.emit("online-users", Array.from(onlineUsers.keys()));
+}
+
+io.use((socket, next) => {
+  try {
+    const token = socket.handshake.auth?.token;
+    if (!token) return next(new Error("Authentication required"));
+    socket.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    next(new Error("Invalid or expired token"));
+  }
+});
 
 io.on("connection", socket => {
+  const username = socket.user.username;
+  onlineUsers.set(username, socket.id);
+  emitOnlineUsers();
+
   socket.on("join-channel", channel => {
-    if (
-      typeof channel !== "string" ||
-      !channel.trim()
-    ) {
-      return;
-    }
-
+    const safeChannel = String(channel || "").slice(0, 40);
     for (const room of socket.rooms) {
-      if (room !== socket.id) {
-        socket.leave(room);
-      }
+      if (room !== socket.id) socket.leave(room);
     }
-
-    socket.join(channel.trim().slice(0, 50));
+    socket.join(safeChannel);
   });
 
   socket.on("send-message", data => {
-    if (
-      !data ||
-      typeof data.username !== "string" ||
-      typeof data.channel !== "string" ||
-      typeof data.content !== "string"
-    ) {
-      return;
-    }
+    const channel = String(data?.channel || "").slice(0, 40);
+    const message = String(data?.text || "").trim().slice(0, 2000);
+    if (!channel || !message) return;
 
-    const username = data.username.trim().slice(0, 30);
-    const channel = data.channel.trim().slice(0, 50);
-    const content = data.content.trim().slice(0, 2000);
+    const user = db.prepare("SELECT avatar FROM users WHERE id = ?").get(socket.user.id);
+    const result = db.prepare(
+      "INSERT INTO messages (username, channel, text) VALUES (?, ?, ?)"
+    ).run(username, channel, message);
 
-    if (!username || !channel || !content) {
-      return;
-    }
+    const saved = db.prepare(`
+      SELECT id, username, channel, text, created_at
+      FROM messages WHERE id = ?
+    `).get(result.lastInsertRowid);
 
-    if (!socket.rooms.has(channel)) {
-      return;
-    }
+    io.to(channel).emit("new-message", {
+      ...saved,
+      avatar: user?.avatar || ""
+    });
+  });
 
-    try {
-      const result = db.prepare(`
-        INSERT INTO messages (username, channel, content)
-        VALUES (?, ?, ?)
-      `).run(username, channel, content);
+  const relayEvents = [
+    "call-user",
+    "call-accepted",
+    "call-rejected",
+    "call-ended",
+    "webrtc-offer",
+    "webrtc-answer",
+    "webrtc-ice-candidate"
+  ];
 
-      const message = {
-        id: result.lastInsertRowid,
-        username,
-        channel,
-        content,
-        created_at: new Date().toISOString()
-      };
+  for (const event of relayEvents) {
+    socket.on(event, data => {
+      const target = String(data?.to || "");
+      const targetSocketId = onlineUsers.get(target);
+      if (!targetSocketId) return;
 
-      io.to(channel).emit("new-message", message);
-    } catch (error) {
-      console.error("Message error:", error);
+      io.to(targetSocketId).emit(event === "call-user" ? "incoming-call" : event, {
+        ...data,
+        from: username,
+        to: target
+      });
+    });
+  }
+
+  socket.on("disconnect", () => {
+    if (onlineUsers.get(username) === socket.id) {
+      onlineUsers.delete(username);
+      emitOnlineUsers();
     }
   });
 });
 
-// ===============================
-// SERVER START
-// ===============================
-
-server.listen(PORT, "0.0.0.0", () => {
+server.listen(PORT, () => {
   console.log(`ASTERA server running on port ${PORT}`);
-  console.log(`Database: ${databasePath}`);
-  console.log(`Uploads: ${uploadDir}`);
+  console.log(`Database: ${path.join(DATA_DIR, "astera.db")}`);
+  console.log(`Uploads: ${UPLOAD_DIR}`);
 });
-
-// ===============================
-// GRACEFUL SHUTDOWN
-// ===============================
 
 function shutdown() {
-  console.log("Shutting down ASTERA...");
-
-  server.close(() => {
-    db.close();
-    process.exit(0);
-  });
+  io.close();
+  db.close();
+  server.close(() => process.exit(0));
 }
 
-process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
