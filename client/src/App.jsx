@@ -1,8 +1,7 @@
-
 import React, { useEffect, useState, useRef } from "react";
 import { io } from "socket.io-client";
 
-const API = "http://localhost:3000";
+const API = "https://astera-server-65k9.onrender.com";
 
 export default function App() {
   const [username, setUsername] = useState("");
@@ -14,14 +13,17 @@ export default function App() {
   const [channel, setChannel] = useState("general");
   const [messages, setMessages] = useState([]);
   const [message, setMessage] = useState("");
+
   const [profile, setProfile] = useState({
     username: "",
     avatar: null,
     status: "На связи",
     about: ""
   });
+
   const [showProfile, setShowProfile] = useState(false);
   const [uploading, setUploading] = useState(false);
+
   const socketRef = useRef(null);
   const fileRef = useRef(null);
 
@@ -29,19 +31,25 @@ export default function App() {
     Authorization: `Bearer ${token}`
   };
 
+  // Загрузка профиля
   useEffect(() => {
     if (!token) return;
 
     fetch(`${API}/api/profile`, {
       headers: authHeaders
     })
-      .then(res => res.json())
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        return data;
+      })
       .then(data => {
         if (data.username) setProfile(data);
       })
       .catch(() => setError("Не удалось загрузить профиль"));
   }, [token]);
 
+  // Подключение к чату и загрузка сообщений
   useEffect(() => {
     if (!token) return;
 
@@ -50,8 +58,14 @@ export default function App() {
 
     socket.emit("join-channel", channel);
 
-    fetch(`${API}/api/messages/${channel}`)
-      .then(res => res.json())
+    fetch(`${API}/api/messages/${channel}`, {
+      headers: authHeaders
+    })
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        return data;
+      })
       .then(setMessages)
       .catch(() => setError("Не удалось загрузить сообщения"));
 
@@ -61,24 +75,39 @@ export default function App() {
       }
     });
 
-    return () => socket.disconnect();
+    socket.on("connect_error", () => {
+      setError("Ошибка подключения к чату");
+    });
+
+    return () => {
+      socket.disconnect();
+    };
   }, [token, channel]);
 
+  // Регистрация и вход
   async function handleAuth(event) {
     event.preventDefault();
     setError("");
 
     try {
       const endpoint = isRegister ? "register" : "login";
+
       const response = await fetch(`${API}/api/${endpoint}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, password })
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          username,
+          password
+        })
       });
 
       const data = await response.json();
 
-      if (!response.ok) throw new Error(data.error);
+      if (!response.ok) {
+        throw new Error(data.error || "Ошибка авторизации");
+      }
 
       setToken(data.token);
       setCurrentUser(data.username);
@@ -87,8 +116,10 @@ export default function App() {
     }
   }
 
+  // Загрузка аватара
   async function uploadAvatar(event) {
     const file = event.target.files[0];
+
     if (!file) return;
 
     if (!file.type.startsWith("image/")) {
@@ -111,9 +142,14 @@ export default function App() {
 
       const data = await response.json();
 
-      if (!response.ok) throw new Error(data.error);
+      if (!response.ok) {
+        throw new Error(data.error || "Ошибка загрузки");
+      }
 
-      setProfile(old => ({ ...old, avatar: data.avatar }));
+      setProfile(old => ({
+        ...old,
+        avatar: data.avatar
+      }));
     } catch (err) {
       setError(err.message || "Не удалось загрузить аватар");
     } finally {
@@ -122,6 +158,7 @@ export default function App() {
     }
   }
 
+  // Сохранение профиля
   async function saveProfile() {
     try {
       const response = await fetch(`${API}/api/profile`, {
@@ -137,7 +174,10 @@ export default function App() {
       });
 
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error);
+
+      if (!response.ok) {
+        throw new Error(data.error || "Ошибка сохранения");
+      }
 
       setShowProfile(false);
     } catch (err) {
@@ -145,8 +185,10 @@ export default function App() {
     }
   }
 
+  // Отправка сообщения
   function sendMessage(event) {
     event.preventDefault();
+
     if (!message.trim() || !socketRef.current) return;
 
     socketRef.current.emit("send-message", {
@@ -158,34 +200,51 @@ export default function App() {
     setMessage("");
   }
 
+  // Выход из аккаунта
   function logout() {
     socketRef.current?.disconnect();
+
     setToken("");
     setCurrentUser("");
     setMessages([]);
+
     setProfile({
       username: "",
       avatar: null,
       status: "На связи",
       about: ""
     });
+
+    setError("");
   }
 
+  // Адрес аватара
   function avatarUrl() {
     return profile.avatar ? `${API}${profile.avatar}` : null;
   }
 
+  // Экран авторизации
   if (!token) {
     return (
       <main className="auth-page">
         <div className="auth-card">
           <div className="logo">✦ ASTERA</div>
-          <p className="slogan">YOUR WORLD. YOUR COMMUNITY.</p>
-          <h1>{isRegister ? "Создать аккаунт" : "С возвращением"}</h1>
-          <p className="subtitle">Добро пожаловать в свою вселенную</p>
+
+          <p className="slogan">
+            YOUR WORLD. YOUR COMMUNITY.
+          </p>
+
+          <h1>
+            {isRegister ? "Создать аккаунт" : "С возвращением"}
+          </h1>
+
+          <p className="subtitle">
+            Добро пожаловать в свою вселенную
+          </p>
 
           <form onSubmit={handleAuth}>
             <label>Имя пользователя</label>
+
             <input
               value={username}
               onChange={e => setUsername(e.target.value)}
@@ -194,6 +253,7 @@ export default function App() {
             />
 
             <label>Пароль</label>
+
             <input
               type="password"
               value={password}
@@ -203,7 +263,9 @@ export default function App() {
               required
             />
 
-            {error && <div className="error">{error}</div>}
+            {error && (
+              <div className="error">{error}</div>
+            )}
 
             <button type="submit">
               {isRegister ? "Создать аккаунт" : "Войти"}
@@ -211,11 +273,16 @@ export default function App() {
           </form>
 
           <p className="switch-auth">
-            {isRegister ? "Уже есть аккаунт?" : "Ещё нет аккаунта?"}
-            <span onClick={() => {
-              setIsRegister(!isRegister);
-              setError("");
-            }}>
+            {isRegister
+              ? "Уже есть аккаунт?"
+              : "Ещё нет аккаунта?"}
+
+            <span
+              onClick={() => {
+                setIsRegister(!isRegister);
+                setError("");
+              }}
+            >
               {isRegister ? " Войти" : " Регистрация"}
             </span>
           </p>
@@ -224,13 +291,19 @@ export default function App() {
     );
   }
 
+  // Основной интерфейс ASTERA
   return (
     <main className="app-layout">
       <aside className="sidebar">
         <div className="logo">✦ ASTERA</div>
-        <p className="sidebar-caption">ТВОЯ ВСЕЛЕННАЯ</p>
 
-        <div className="section-title">ТЕКСТОВЫЕ КАНАЛЫ</div>
+        <p className="sidebar-caption">
+          ТВОЯ ВСЕЛЕННАЯ
+        </p>
+
+        <div className="section-title">
+          ТЕКСТОВЫЕ КАНАЛЫ
+        </div>
 
         {["general", "gaming", "memes", "music"].map(item => (
           <button
@@ -251,13 +324,21 @@ export default function App() {
 
           <div className="user-info">
             <strong>{currentUser}</strong>
-            <small>{profile.status || "На связи"}</small>
+
+            <small>
+              {profile.status || "На связи"}
+            </small>
           </div>
 
-          <button className="logout" onClick={logout}>↪</button>
+          <button className="logout" onClick={logout}>
+            ↪
+          </button>
         </div>
 
-        <button className="channel" onClick={() => setShowProfile(true)}>
+        <button
+          className="channel"
+          onClick={() => setShowProfile(true)}
+        >
           ⚙ Мой профиль
         </button>
       </aside>
@@ -266,7 +347,10 @@ export default function App() {
         <header className="chat-header">
           <div>
             <h2># {channel}</h2>
-            <small>Добро пожаловать в ASTERA</small>
+
+            <small>
+              Добро пожаловать в ASTERA
+            </small>
           </div>
         </header>
 
@@ -276,6 +360,7 @@ export default function App() {
               <div className="avatar">
                 {msg.username?.[0]?.toUpperCase()}
               </div>
+
               <div>
                 <strong>{msg.username}</strong>
                 <p>{msg.content}</p>
@@ -290,6 +375,7 @@ export default function App() {
             onChange={e => setMessage(e.target.value)}
             placeholder={`Написать в #${channel}...`}
           />
+
           <button type="submit">➤</button>
         </form>
       </section>
@@ -319,7 +405,9 @@ export default function App() {
               onClick={() => fileRef.current?.click()}
               disabled={uploading}
             >
-              {uploading ? "Загрузка..." : "Выбрать фотографию с ПК"}
+              {uploading
+                ? "Загрузка..."
+                : "Выбрать фотографию с ПК"}
             </button>
 
             <input
@@ -331,12 +419,15 @@ export default function App() {
             />
 
             <label>Мой статус</label>
+
             <select
               value={profile.status}
-              onChange={e => setProfile(old => ({
-                ...old,
-                status: e.target.value
-              }))}
+              onChange={e =>
+                setProfile(old => ({
+                  ...old,
+                  status: e.target.value
+                }))
+              }
             >
               <option>На связи</option>
               <option>Играю</option>
@@ -346,20 +437,28 @@ export default function App() {
             </select>
 
             <label>О себе</label>
+
             <textarea
               value={profile.about}
-              onChange={e => setProfile(old => ({
-                ...old,
-                about: e.target.value
-              }))}
+              onChange={e =>
+                setProfile(old => ({
+                  ...old,
+                  about: e.target.value
+                }))
+              }
               placeholder="Расскажи немного о себе..."
               maxLength={300}
               rows={4}
             />
 
-            {error && <div className="error">{error}</div>}
+            {error && (
+              <div className="error">{error}</div>
+            )}
 
-            <button className="profile-button" onClick={saveProfile}>
+            <button
+              className="profile-button"
+              onClick={saveProfile}
+            >
               Сохранить профиль
             </button>
           </div>
